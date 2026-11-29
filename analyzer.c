@@ -318,7 +318,7 @@ static void classify_finding(Event *ev, const char *executable) {
         "/etc/hosts", "/etc/resolv.conf", "/root/.bashrc",
         "/root/.profile", "/home/*/.bashrc", "/home/*/.profile",
         "/bin/**", "/sbin/**", "/usr/bin/**", "/usr/sbin/**",
-        "/etc/passwd"
+        "/etc/passwd", "/etc/shadow"
     };
     static const char *const sensitive_deletes[] = {
         "/var/log/**", "/root/.bash_history", "/root/.zsh_history",
