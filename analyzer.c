@@ -273,6 +273,16 @@ static int is_apt_process(const char *path) {
         strcmp(path, "/usr/bin/sqv") == 0);
 }
 
+static int is_dpkg_process(const char *path) {
+    return path && strcmp(path, "/usr/bin/dpkg") == 0;
+}
+
+static int has_suffix(const char *value, const char *suffix) {
+    size_t value_len = strlen(value), suffix_len = strlen(suffix);
+    return value_len >= suffix_len &&
+           strcmp(value + value_len - suffix_len, suffix) == 0;
+}
+
 /* npm itself must read its configuration, but package scripts are separate executables. */
 static int is_npm_cli_process(const char *path) {
     return path && (
@@ -302,6 +312,14 @@ static void classify_finding(Event *ev, const char *executable) {
          "/root/.npmrc", "/home/*/.npmrc",
         "/root/.git-credentials", "/home/*/.git-credentials"
     };
+    static const char *const sensitive_writes[] = {
+        "/root/.ssh/**", "/home/*/.ssh/**",
+        "/etc/cron*", "/etc/cron*/**", "/etc/systemd/system/**",
+        "/etc/hosts", "/etc/resolv.conf", "/root/.bashrc",
+        "/root/.profile", "/home/*/.bashrc", "/home/*/.profile",
+        "/bin/**", "/sbin/**", "/usr/bin/**", "/usr/sbin/**",
+        "/etc/passwd", "/etc/shadow"
+    };
     static const char *const sensitive_deletes[] = {
         "/var/log/**", "/root/.bash_history", "/root/.zsh_history",
         "/home/*/.bash_history", "/home/*/.zsh_history",
@@ -319,6 +337,19 @@ static void classify_finding(Event *ev, const char *executable) {
         ev->flagged = 1;
         snprintf(ev->reason, sizeof(ev->reason),
                  "read from a sensitive credential or account file");
+    } else if (strcmp(ev->intent, "FILE_WRITE") == 0 &&
+               is_dpkg_process(executable) &&
+               (has_suffix(ev->path, ".dpkg-new") ||
+                has_suffix(ev->path, ".dpkg-tmp") ||
+                has_suffix(ev->path, ".dpkg-old"))) {
+        /* dpkg stages package files with these temporary suffixes. */
+        return;
+    } else if (strcmp(ev->intent, "FILE_WRITE") == 0 &&
+               matches_path(ev->path, sensitive_writes,
+                            sizeof(sensitive_writes) / sizeof(sensitive_writes[0]))) {
+        ev->flagged = 1;
+        snprintf(ev->reason, sizeof(ev->reason),
+                 "write to a system, startup, or credential-sensitive path");
     } else if (strcmp(ev->intent, "FILE_DELETE") == 0 &&
                matches_path(ev->path, sensitive_deletes,
                             sizeof(sensitive_deletes) / sizeof(sensitive_deletes[0])) &&
@@ -491,12 +522,10 @@ static int get_int(struct json_object *obj,
     return fallback;
 }
 
-int main(int argc, char *argv[]) {
+int entry() {
 
-    const char *filename =
-        argc > 1 ? argv[1] : "depsandbox.log";
-    const char *finding_filename =
-        argc > 2 ? argv[2] : "suspicious-report.log";
+    const char *filename = "depsandbox.log";
+    const char *finding_filename = "suspicious-report.log";
 
     if (strcmp(filename, finding_filename) == 0) {
         fprintf(stderr, "Raw log and suspicious report must be different files.\n");
@@ -628,8 +657,11 @@ int main(int argc, char *argv[]) {
     }
 
     fclose(file);
-    if (findings == 0)
+    if (findings == 0){
         fprintf(finding_file, "No HIGH indicators matched. SAFE means no configured HIGH rule matched.\n");
+		return 0;
+	}
+
     fprintf(finding_file, "\n=== HIGH SUMMARY ===\nHIGH: %d\n", findings);
     fclose(finding_file);
 
@@ -704,5 +736,5 @@ int main(int argc, char *argv[]) {
 
     printf("\nHIGH events          : %d (written to %s)\n", findings, finding_filename);
 
-    return 0;
+    return 1;
 }

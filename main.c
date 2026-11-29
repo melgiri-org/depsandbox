@@ -17,6 +17,7 @@
 #include <sched.h>
 #include <netinet/in.h>
 #include <limits.h>
+#include "analyzer.h"
 
 
 // Escape a pathname before writing it into a JSON string.
@@ -203,10 +204,15 @@ static void read_socket_address(pid_t pid, unsigned long remote,
 }
 
 int main(int argc, char **argv) {
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
-        perror("socketpair");
-        return 1;
+	if (argc < 2) {
+		fprintf(stderr, "Usage: %s <command> [args...]\n", argv[0]);
+		return 1;
+	}
+
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+		perror("socketpair");
+		return 1;
     }
 
 	pid_t pid = fork();
@@ -264,16 +270,49 @@ int main(int argc, char **argv) {
             perror("send_fd");
             close(notif_fd);
             exit(1);
-        }
-        close(notif_fd);
-        close(sv[1]);
+		}
+		close(notif_fd);
+		close(sv[1]);
 
-        // Launch target shell / environment
-        char *args[] = {"/bin/unshare", "-p", "--map-root-user", "-f", "-U", "-R" ,"root/" ,"/bin/bash", NULL};
-        execvp(args[0], args);
-        perror("execvp");
-        exit(1);
+		// Launch target shell / environment
+		const char *prefix[] = {
+			"/bin/unshare",
+			"-p",
+			"--map-root-user",
+			"-f",
+			"-U",
+			"-R", "root/"
+		};
+		size_t prefix_len = sizeof(prefix) / sizeof(prefix[0]);
 
+		// User command starts at argv[1] and has (argc - 1) items
+		size_t extra_len = (size_t)(argc - 1);
+
+		// Allocate prefix + user command args + trailing NULL
+		char **args = malloc((prefix_len + extra_len + 1) * sizeof(char *));
+		if (!args) {
+			perror("malloc");
+			return 1;
+		}
+
+		size_t idx = 0;
+		for (size_t i = 0; i < prefix_len; i++) {
+			args[idx++] = (char *)prefix[i];
+		}
+		for (int i = 1; i < argc; i++) {
+			args[idx++] = argv[i];
+		}
+		args[idx] = NULL;
+
+		// Optional: print to verify before execvp
+		// for (size_t i = 0; args[i] != NULL; i++) {
+		//     printf("args[%zu] = %s\n", i, args[i]);
+		// }
+
+		execvp(args[0], args);
+		perror("execvp failed");
+		free(args);
+		return 1;
     } else {
         // ==================== PARENT PROCESS (Supervisor) ====================
         close(sv[1]); // Close child socket end
@@ -289,7 +328,7 @@ int main(int argc, char **argv) {
         }
 
         // Open local telemetry log file
-        const char *log_path = argc > 1 ? argv[1] : "depsandbox.log";
+        const char *log_path = "depsandbox.log";
         FILE *log_file = fopen(log_path, "a");
         if (!log_file) {
             perror("fopen log file");
@@ -399,8 +438,27 @@ int main(int argc, char **argv) {
         fprintf(log_file, "[depsandbox_log] [INFO] Child process exited. Supervisor shutting down.\n");
         fclose(log_file);
         close(notif_fd);
-		// TODO: Analysis
-    }
+		printf("ok\n");
+		int r = entry();
+		if (r == 0) {
+			char **arg = malloc(sizeof(char *) * argc);
+			if (!arg) {
+				perror("malloc");
+				return 1;
+			}
 
-    return 0;
+			for (int i = 0; i < argc - 1; i++) {
+				arg[i] = argv[i + 1];
+			}
+			arg[argc - 1] = NULL;
+
+			execvp(argv[1], arg);
+
+			perror("execvp");
+			free(arg);
+			return 1;
+		}
+	}
+
+    return 1;
 }
