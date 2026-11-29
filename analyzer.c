@@ -15,6 +15,7 @@ typedef struct {
     int ppid;
     int event_count;
     char executable[512];
+    int npm_cli;
 } Process;
 
 typedef struct {
@@ -160,6 +161,14 @@ static int same_event(const Event *a, const Event *b) {
 }
 
 /* Aggregate identical events for the report; the original log is untouched. */
+static int is_npm_cli_process(const char *path);
+
+static int is_node_interpreter(const char *path) {
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    return strcmp(name, "node") == 0;
+}
+
 static void record_event(const Event *source) {
 
     int index = find_process(source->pid);
@@ -174,9 +183,15 @@ static void record_event(const Event *source) {
         processes[index].event_count = 0;
     }
 
-    if (strcmp(source->intent, "PROCESS_EXEC") == 0)
+    if (strcmp(source->intent, "PROCESS_EXEC") == 0) {
+        if (is_npm_cli_process(source->path))
+            processes[index].npm_cli = 1;
+        else if (!is_node_interpreter(source->path))
+            processes[index].npm_cli = 0;
         snprintf(processes[index].executable,
-                 sizeof(processes[index].executable), "%s", source->path);
+                 sizeof(processes[index].executable), "%.*s",
+                 (int)sizeof(processes[index].executable) - 1, source->path);
+    }
 
     processes[index].event_count++;
 
@@ -270,7 +285,7 @@ static int is_npm_cli_process(const char *path) {
 
 static int is_npm_cli_pid(int pid) {
     int index = find_process(pid);
-    return index >= 0 && is_npm_cli_process(processes[index].executable);
+    return index >= 0 && processes[index].npm_cli;
 }
 
 static int is_user_npmrc(const char *path) {
@@ -538,7 +553,7 @@ int main(int argc, char *argv[]) {
         Event ev;
         memset(&ev, 0, sizeof(ev));
 
-        ev.pid = get_int(obj, "pid", 0);
+        ev.pid = get_int(obj, "tgid", get_int(obj, "pid", 0));
         ev.ppid = get_int(obj, "ppid", 0);
 
         const char *intent = get_string(obj, "intent");

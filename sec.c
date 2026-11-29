@@ -56,6 +56,23 @@ pid_t get_parent_pid(pid_t target_pid) {
     return ppid;
 }
 
+/* Seccomp supplies a thread ID; Tgid identifies its owning process. */
+static pid_t get_thread_group_pid(pid_t tid) {
+    char path[64], line[128];
+    snprintf(path, sizeof(path), "/proc/%d/status", tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return tid;
+    pid_t tgid = tid;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Tgid:", 5) == 0) {
+            sscanf(line + 5, "%d", &tgid);
+            break;
+        }
+    }
+    fclose(f);
+    return tgid;
+}
+
 // Helper function to send a file descriptor over a UNIX domain socket
 int send_fd(int socket, int fd) {
     struct msghdr msg = {0};
@@ -135,8 +152,8 @@ static void absolute_tracee_path(pid_t pid, int dirfd, const char *raw,
 
 static void log_file_event(FILE *log_file, pid_t pid, const char *intent,
                            const char *path) {
-    fprintf(log_file, "{\"pid\":%d,\"ppid\":%d,\"intent\":",
-            pid, get_parent_pid(pid));
+    fprintf(log_file, "{\"pid\":%d,\"tgid\":%d,\"ppid\":%d,\"intent\":",
+            pid, get_thread_group_pid(pid), get_parent_pid(pid));
     log_json_string(log_file, intent);
     fprintf(log_file, ",\"path\":");
     log_json_string(log_file, path);
