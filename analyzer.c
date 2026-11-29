@@ -258,6 +258,26 @@ static int is_apt_process(const char *path) {
         strcmp(path, "/usr/bin/sqv") == 0);
 }
 
+/* npm itself must read its configuration, but package scripts are separate executables. */
+static int is_npm_cli_process(const char *path) {
+    return path && (
+        strcmp(path, "/usr/bin/npm") == 0 ||
+        strcmp(path, "/bin/npm") == 0 ||
+        strcmp(path, "/usr/local/bin/npm") == 0 ||
+        strcmp(path, "/usr/share/nodejs/npm/bin/npm-cli.js") == 0 ||
+        strcmp(path, "/usr/local/lib/node_modules/npm/bin/npm-cli.js") == 0);
+}
+
+static int is_npm_cli_pid(int pid) {
+    int index = find_process(pid);
+    return index >= 0 && is_npm_cli_process(processes[index].executable);
+}
+
+static int is_user_npmrc(const char *path) {
+    return strcmp(path, "/root/.npmrc") == 0 ||
+           fnmatch("/home/*/.npmrc", path, 0) == 0;
+}
+
 /* Only known high-risk file and execution indicators enter the findings report. */
 static void classify_finding(Event *ev, const char *executable) {
     static const char *const secret_reads[] = {
@@ -279,7 +299,8 @@ static void classify_finding(Event *ev, const char *executable) {
     if (strcmp(ev->intent, "FILE_READ") == 0 &&
         matches_path(ev->path, secret_reads,
                      sizeof(secret_reads) / sizeof(secret_reads[0])) &&
-        !is_package_setup_process(executable)) {
+        !(is_user_npmrc(ev->path) ? is_npm_cli_pid(ev->pid)
+                                   : is_package_setup_process(executable))) {
         ev->flagged = 1;
         snprintf(ev->reason, sizeof(ev->reason),
                  "read from a sensitive credential or account file");
