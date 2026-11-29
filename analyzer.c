@@ -4,7 +4,7 @@
 #include <fnmatch.h>
 #include <json-c/json.h>
 
-#define MAX_PROCESSES 2048
+#define MAX_PROCESSES 12000
 #define MAX_EVENTS 20000
 #define MAX_LINE 8192
 #define FIELD_SIZE 2048
@@ -15,6 +15,7 @@ typedef struct {
     int pid;
     int ppid;
     int event_count;
+    char executable[512];
 } Process;
 
 typedef struct {
@@ -31,6 +32,9 @@ typedef struct {
     int has_payload;
     int is_network;
     int missing_path;
+    int flagged;
+    char severity[16];
+    char reason[192];
     int occurrences;
 } Event;
 
@@ -52,6 +56,7 @@ static int reads = 0;
 static int writes = 0;
 static int deletes = 0;
 static int clones = 0;
+static int process_execs = 0;
 static int allowed = 0;
 static int denied = 0;
 static int errors = 0;
@@ -64,6 +69,7 @@ static int whitelisted_events = 0;
 static int review_events = 0;
 static int missing_path_events = 0;
 static int unique_event_overflow = 0;
+static int unresolved_connect_events = 0;
 
 /* Whitelist rules: path AND operation must match. */
 static WhitelistRule whitelist[] = {
@@ -192,6 +198,10 @@ static void record_event(const Event *source) {
         processes[index].event_count = 0;
     }
 
+    if (strcmp(source->intent, "PROCESS_EXEC") == 0)
+        snprintf(processes[index].executable,
+                 sizeof(processes[index].executable), "%s", source->path);
+
     processes[index].event_count++;
 
     if (processes[index].ppid <= 0 && source->ppid > 0)
@@ -225,7 +235,163 @@ static int is_noise_event(const Event *e) {
         }
     }
 
+
+
     return 0;
+}
+
+
+static const char *process_executable_context(int pid) {
+    const char *nearest = NULL;
+    for (int depth = 0; depth < 32 && pid > 0; depth++) {
+        int index = find_process(pid);
+        if (index < 0) return nearest;
+        if (processes[index].executable[0]) {
+            const char *candidate = processes[index].executable;
+            if (strcmp(candidate, "/usr/sbin/update-ca-certificates") == 0)
+                return candidate;
+            if (!nearest) nearest = candidate;
+        }
+        pid = processes[index].ppid;
+    }
+    return nearest;
+}
+
+static int matches_path(const char *path, const char *const patterns[], size_t count) {
+    for (size_t i = 0; i < count; i++)
+        if (fnmatch(patterns[i], path, 0) == 0) return 1;
+
+
+    return 0;
+}
+
+/* These are review indicators, not proof that an event is malicious. */
+static int is_package_setup_process(const char *path) {
+    return path && (
+        strcmp(path, "/usr/sbin/dpkg-preconfigure") == 0 ||
+        strcmp(path, "/usr/share/debconf/frontend") == 0 ||
+        fnmatch("/var/lib/dpkg/info/*.config", path, 0) == 0 ||
+        fnmatch("/var/lib/dpkg/info/*.postinst", path, 0) == 0);
+}
+
+static int is_apt_process(const char *path) {
+    return path && (
+        strcmp(path, "/usr/bin/apt") == 0 ||
+        strcmp(path, "/usr/bin/apt-get") == 0 ||
+        fnmatch("/usr/lib/apt/methods/*", path, 0) == 0 ||
+        strcmp(path, "/usr/bin/sqv") == 0);
+}
+
+static int is_dpkg_process(const char *path) {
+    return path && strcmp(path, "/usr/bin/dpkg") == 0;
+}
+
+static int has_suffix(const char *value, const char *suffix) {
+    size_t value_len = strlen(value), suffix_len = strlen(suffix);
+    return value_len >= suffix_len &&
+           strcmp(value + value_len - suffix_len, suffix) == 0;
+}
+
+static void classify_finding(Event *ev, const char *executable) {
+    static const char *const secret_reads[] = {
+        "/root/.ssh/**", "/home/*/.ssh/**", "/root/.aws/**",
+        "/home/*/.aws/**", "/root/.gnupg/**", "/home/*/.gnupg/**",
+        "/root/.config/gcloud/**", "/home/*/.config/gcloud/**",
+        "/etc/shadow", "/root/.npmrc", "/home/*/.npmrc",
+        "/root/.git-credentials", "/home/*/.git-credentials"
+    };
+    static const char *const sensitive_writes[] = {
+        "/etc/cron*", "/etc/cron*/**", "/etc/systemd/system/**",
+        "/etc/hosts", "/etc/resolv.conf", "/root/.bashrc",
+        "/root/.profile", "/home/*/.bashrc", "/home/*/.profile",
+        "/bin/**", "/sbin/**", "/usr/bin/**", "/usr/sbin/**"
+    };
+    static const char *const sensitive_deletes[] = {
+        "/var/log/**", "/root/.bash_history", "/root/.zsh_history",
+        "/home/*/.bash_history", "/home/*/.zsh_history",
+        "/etc/cron*", "/etc/cron*/**", "/etc/systemd/system/**"
+    };
+    static const char *const temp_paths[] = {
+        "/tmp/**", "/var/tmp/**", "/dev/shm/**"
+    };
+
+    if (strcmp(ev->intent, "FILE_READ") == 0 &&
+        matches_path(ev->path, secret_reads,
+                     sizeof(secret_reads) / sizeof(secret_reads[0]))) {
+        ev->flagged = 1;
+        if (is_package_setup_process(executable)) {
+            snprintf(ev->severity, sizeof(ev->severity), "REVIEW");
+            snprintf(ev->reason, sizeof(ev->reason), "sensitive-file read during package setup; inspect package provenance and script");
+        } else {
+            snprintf(ev->severity, sizeof(ev->severity), "HIGH");
+            snprintf(ev->reason, sizeof(ev->reason), "read from a sensitive credential or account file");
+        }
+    } else if (strcmp(ev->intent, "FILE_WRITE") == 0 &&
+        is_dpkg_process(executable) &&
+        (has_suffix(ev->path, ".dpkg-new") ||
+         has_suffix(ev->path, ".dpkg-tmp") ||
+         has_suffix(ev->path, ".dpkg-old"))) {
+        /* dpkg stages package files under temporary suffixes before rename. */
+        return;
+    } else if (strcmp(ev->intent, "FILE_WRITE") == 0 &&
+        matches_path(ev->path, sensitive_writes,
+                     sizeof(sensitive_writes) / sizeof(sensitive_writes[0]))) {
+        ev->flagged = 1;
+        snprintf(ev->severity, sizeof(ev->severity), "REVIEW");
+        snprintf(ev->reason, sizeof(ev->reason), "write to a system, startup, or persistence-sensitive path");
+    } else if (strcmp(ev->intent, "FILE_WRITE") == 0 &&
+        (is_apt_process(executable) ||
+         fnmatch("/tmp/ca-certificates.tmp.*", ev->path, 0) == 0 ||
+         (executable && strcmp(executable, "/usr/sbin/update-ca-certificates") == 0))) {
+        /* APT verification and the CA update tool create temporary files routinely. */
+        return;
+    } else if (strcmp(ev->intent, "FILE_WRITE") == 0 &&
+        matches_path(ev->path, temp_paths,
+                     sizeof(temp_paths) / sizeof(temp_paths[0]))) {
+        ev->flagged = 1;
+        snprintf(ev->severity, sizeof(ev->severity), "REVIEW");
+        snprintf(ev->reason, sizeof(ev->reason), "write to a temporary execution area");
+    } else if (strcmp(ev->intent, "FILE_DELETE") == 0 &&
+        is_apt_process(executable) &&
+        fnmatch("/var/log/apt/**", ev->path, 0) == 0) {
+        /* APT maintains its own eipp log during package transactions. */
+        return;
+    } else if (strcmp(ev->intent, "FILE_DELETE") == 0 &&
+        matches_path(ev->path, sensitive_deletes,
+                     sizeof(sensitive_deletes) / sizeof(sensitive_deletes[0]))) {
+        ev->flagged = 1;
+        snprintf(ev->severity, sizeof(ev->severity), "HIGH");
+        snprintf(ev->reason, sizeof(ev->reason), "delete of logs, shell history, or persistence configuration");
+    } else if (strcmp(ev->intent, "PROCESS_EXEC") == 0 &&
+        matches_path(ev->path, temp_paths,
+                     sizeof(temp_paths) / sizeof(temp_paths[0]))) {
+        ev->flagged = 1;
+        snprintf(ev->severity, sizeof(ev->severity), "HIGH");
+        snprintf(ev->reason, sizeof(ev->reason), "execution from a temporary directory");
+    } else if (ev->is_network && strcmp(ev->intent, "CONNECT") == 0) {
+        /* Unparsed addresses and DNS resolver lookups are telemetry, not IOCs. */
+        if (!ev->dest_ip[0] || !ev->has_port || ev->dest_port == 53)
+            return;
+        if (executable && fnmatch("/usr/lib/apt/methods/*", executable, 0) == 0)
+            return;
+        ev->flagged = 1;
+        snprintf(ev->severity, sizeof(ev->severity), "REVIEW");
+        snprintf(ev->reason, sizeof(ev->reason), "outbound connection needs registry or domain context");
+    }
+}
+
+
+static void write_finding(FILE *out, const Event *ev) {
+    fprintf(out, "[%s] %s | PID %d PPID %d | ",
+            ev->severity, ev->reason, ev->pid, ev->ppid);
+    if (ev->is_network) {
+        fprintf(out, "%s destination=%s port=%d", ev->intent,
+                ev->dest_ip[0] ? ev->dest_ip : "unknown",
+                ev->has_port ? ev->dest_port : 0);
+    } else {
+        fprintf(out, "%s %s", ev->intent, ev->path);
+    }
+    fputc('\n', out);
 }
 
 static int is_visited(int pid, const int visited[],
@@ -235,6 +401,8 @@ static int is_visited(int pid, const int visited[],
         if (visited[i] == pid)
             return 1;
     }
+
+
 
     return 0;
 }
@@ -405,6 +573,13 @@ int main(int argc, char *argv[]) {
 
     const char *filename =
         argc > 1 ? argv[1] : "depsandbox.log";
+    const char *finding_filename =
+        argc > 2 ? argv[2] : "suspicious-report.log";
+
+    if (strcmp(filename, finding_filename) == 0) {
+        fprintf(stderr, "Raw log and suspicious report must be different files.\n");
+        return 1;
+    }
 
     FILE *file = fopen(filename, "r");
 
@@ -412,6 +587,19 @@ int main(int argc, char *argv[]) {
         perror("Unable to open log file");
         return 1;
     }
+
+    FILE *finding_file = fopen(finding_filename, "w");
+    if (!finding_file) {
+        perror("Unable to write suspicious report");
+        fclose(file);
+        return 1;
+    }
+    fprintf(finding_file, "DEPSANDBOX FLAGGED ACTIVITY\n");
+    fprintf(finding_file, "Source log: %s\n", filename);
+    fprintf(finding_file, "Flags are review indicators, not proof of maliciousness.\n\n");
+    int findings = 0;
+    int high_findings = 0;
+    int review_findings = 0;
 
     char line[MAX_LINE];
 
@@ -481,6 +669,8 @@ int main(int argc, char *argv[]) {
 
             else if (strcmp(intent, "CLONE") == 0)
                 clones++;
+            else if (strcmp(intent, "PROCESS_EXEC") == 0)
+                process_execs++;
 
         } else {
 
@@ -517,8 +707,11 @@ int main(int argc, char *argv[]) {
             if (strcmp(event_name, "SOCKET_CREATE") == 0)
                 socket_events++;
 
-            else if (strcmp(event_name, "CONNECT") == 0)
+            else if (strcmp(event_name, "CONNECT") == 0) {
                 connect_events++;
+                if (!dest_ip || !*dest_ip || get_int(obj, "dest_port", 0) <= 0)
+                    unresolved_connect_events++;
+            }
 
             else if (strcmp(event_name, "DATA_TRANSMIT") == 0)
                 transmit_events++;
@@ -551,6 +744,25 @@ int main(int argc, char *argv[]) {
                 review_events++;
         }
 
+        /* Resolve the latest executable observed for this PID. */
+        const char *executable = NULL;
+        if (strcmp(ev.intent, "PROCESS_EXEC") == 0) {
+            executable = ev.path;
+        } else {
+            executable = process_executable_context(ev.pid);
+        }
+
+        /* Stream findings so they are not lost when the summary table fills. */
+        classify_finding(&ev, executable);
+        if (ev.flagged) {
+            write_finding(finding_file, &ev);
+            findings++;
+            if (strcmp(ev.severity, "HIGH") == 0)
+                high_findings++;
+            else if (strcmp(ev.severity, "REVIEW") == 0)
+                review_findings++;
+        }
+
         /* Preserve every event for process analysis. */
         record_event(&ev);
 
@@ -558,6 +770,15 @@ int main(int argc, char *argv[]) {
     }
 
     fclose(file);
+    if (findings == 0)
+        fprintf(finding_file, "No configured indicators matched. This does not prove the package is safe.\n");
+    fprintf(finding_file,
+            "\n=== FLAG SUMMARY ===\n"
+            "HIGH: %d\n"
+            "REVIEW: %d\n"
+            "TOTAL FLAGGED EVENT RECORDS (duplicates included): %d\n",
+            high_findings, review_findings, findings);
+    fclose(finding_file);
 
     printf("\n========== DEPSANDBOX SECURITY REPORT ==========\n");
 
@@ -572,12 +793,14 @@ int main(int argc, char *argv[]) {
     printf("File write requests  : %d\n", writes);
     printf("Delete attempts      : %d\n", deletes);
     printf("Process creation     : %d\n", clones);
+    printf("Process exec events  : %d\n", process_execs);
 
     printf("\n[NETWORK EVENTS]\n");
 
     printf("Socket creation      : %d\n", socket_events);
     printf("Connection attempts  : %d\n", connect_events);
     printf("Data transmit events : %d\n", transmit_events);
+    printf("Connections without destination: %d\n", unresolved_connect_events);
     printf("Other network events : %d\n", other_network_events);
 
     printf("\n[RECORDED ACTIONS]\n");
@@ -637,6 +860,10 @@ int main(int argc, char *argv[]) {
     printf("==================================\n");
 
     print_activities();
+
+
+
+    printf("\nFlagged events       : %d (written to %s)\n", findings, finding_filename);
 
     return 0;
 }

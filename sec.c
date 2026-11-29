@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <sched.h>
 #include <netinet/in.h>
+#include <limits.h>
 
 
 // Escape a pathname before writing it into a JSON string.
@@ -98,7 +99,93 @@ int recv_fd(int socket) {
     return *((int *)CMSG_DATA(cmsg));
 }
 
-int main() {
+
+static int read_tracee_string(pid_t pid, unsigned long remote,
+                              char *buffer, size_t capacity) {
+    if (!remote || capacity < 2) return 0;
+    struct iovec local = { .iov_base = buffer, .iov_len = capacity - 1 };
+    struct iovec target = { .iov_base = (void *)remote, .iov_len = capacity - 1 };
+    ssize_t n = process_vm_readv(pid, &local, 1, &target, 1, 0);
+    if (n <= 0) { buffer[0] = '\0'; return 0; }
+    buffer[n] = '\0';
+    return 1;
+}
+
+static void absolute_tracee_path(pid_t pid, int dirfd, const char *raw,
+                                 char *out, size_t capacity) {
+    if (!raw || !*raw) { out[0] = '\0'; return; }
+    if (raw[0] == '/') { snprintf(out, capacity, "%s", raw); return; }
+    char proc_path[80], base[PATH_MAX];
+    if (dirfd == AT_FDCWD)
+        snprintf(proc_path, sizeof(proc_path), "/proc/%d/cwd", pid);
+    else
+        snprintf(proc_path, sizeof(proc_path), "/proc/%d/fd/%d", pid, dirfd);
+    ssize_t n = readlink(proc_path, base, sizeof(base) - 1);
+    if (n <= 0) { snprintf(out, capacity, "%s", raw); return; }
+    base[n] = '\0';
+    size_t used = strnlen(base, sizeof(base));
+    if (used >= capacity) used = capacity - 1;
+    memcpy(out, base, used);
+    if (used + 1 < capacity) out[used++] = '/';
+    size_t remaining = capacity - used - 1;
+    size_t raw_size = strnlen(raw, remaining);
+    memcpy(out + used, raw, raw_size);
+    out[used + raw_size] = '\0';
+}
+
+static void log_file_event(FILE *log_file, pid_t pid, const char *intent,
+                           const char *path) {
+    fprintf(log_file, "{\"pid\":%d,\"ppid\":%d,\"intent\":",
+            pid, get_parent_pid(pid));
+    log_json_string(log_file, intent);
+    fprintf(log_file, ",\"path\":");
+    log_json_string(log_file, path);
+    fprintf(log_file, ",\"action\":\"OBSERVE\"}\n");
+    fflush(log_file);
+}
+
+static void log_network_event(FILE *log_file, pid_t pid, const char *event,
+                              const char *protocol, const char *ip, int port,
+                              long long payload_bytes, int has_payload) {
+    fprintf(log_file, "{\"pid\":%d,\"ppid\":%d,\"event\":",
+            pid, get_parent_pid(pid));
+    log_json_string(log_file, event);
+    if (protocol && *protocol) {
+        fprintf(log_file, ",\"protocol\":");
+        log_json_string(log_file, protocol);
+    }
+    if (ip && *ip) {
+        fprintf(log_file, ",\"dest_ip\":");
+        log_json_string(log_file, ip);
+    }
+    if (port > 0) fprintf(log_file, ",\"dest_port\":%d", port);
+    if (has_payload) fprintf(log_file, ",\"payload_bytes\":%lld", payload_bytes);
+    fprintf(log_file, ",\"action\":\"OBSERVE\"}\n");
+    fflush(log_file);
+}
+
+static void read_socket_address(pid_t pid, unsigned long remote,
+                                unsigned long length, char *ip,
+                                size_t ip_capacity, int *port) {
+    struct sockaddr_storage address;
+    memset(&address, 0, sizeof(address));
+    size_t size = length < sizeof(address) ? (size_t)length : sizeof(address);
+    if (!remote || size < sizeof(sa_family_t)) return;
+    struct iovec local = { .iov_base = &address, .iov_len = size };
+    struct iovec target = { .iov_base = (void *)remote, .iov_len = size };
+    if (process_vm_readv(pid, &local, 1, &target, 1, 0) <= 0) return;
+    if (address.ss_family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&address;
+        inet_ntop(AF_INET, &a->sin_addr, ip, ip_capacity);
+        *port = ntohs(a->sin_port);
+    } else if (address.ss_family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&address;
+        inet_ntop(AF_INET6, &a->sin6_addr, ip, ip_capacity);
+        *port = ntohs(a->sin6_port);
+    }
+}
+
+int main(int argc, char **argv) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
         perror("socketpair");
@@ -128,16 +215,17 @@ int main() {
             exit(1);
         }
 
-        // Add rules to intercept unlink and unlinkat via User Notifications
+        /* Observe file opens, deletes, process execs, and network activity. */
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(openat), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(unlink), 0);
         seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(unlinkat), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(openat), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(clone), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(clone3), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(vfork), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(socket), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(connect), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(sendto), 0);
-		seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(send), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(rmdir), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(execve), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(execveat), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(socket), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(connect), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(sendto), 0);
+        seccomp_rule_add(ctx, SCMP_ACT_NOTIFY, SCMP_SYS(send), 0);
 
         if (seccomp_load(ctx) < 0) {
             perror("seccomp_load");
@@ -184,9 +272,10 @@ int main() {
         }
 
         // Open local telemetry log file
-        FILE *log_file = fopen("depsandbox.log", "a");
+        const char *log_path = argc > 1 ? argv[1] : "depsandbox.log";
+        FILE *log_file = fopen(log_path, "a");
         if (!log_file) {
-            perror("fopen depsandbox.log");
+            perror("fopen log file");
             close(notif_fd);
             return 1;
         }
@@ -207,92 +296,72 @@ int main() {
                 break;
             }
 
-			// Determine path argument position based on syscall number
-			// unlink(pathname) -> args[0]
-			// unlinkat(dirfd, pathname, flags) -> args[1]
+			int syscall_nr = req.data.nr;
+			char raw_path[1024] = {0};
+			char path[PATH_MAX] = {0};
+			int dirfd = AT_FDCWD;
 			unsigned long path_ptr = 0;
 			unsigned long flags = 0;
 
-			// printf("%d\n", req.data.nr);
-
-
-
-			if (req.data.nr != SCMP_SYS(clone) || req.data.nr != SCMP_SYS(vfork) || req.data.nr != SCMP_SYS(clone3)){
-				if (req.data.nr == SCMP_SYS(unlinkat)) {
-					path_ptr = req.data.args[1];
-				} else if (req.data.nr == SCMP_SYS(openat)) {
-					path_ptr = req.data.args[1];
-					flags = req.data.args[2];
-				} else if (req.data.nr == SCMP_SYS(socket)) {
-					unsigned long type = req.data.args[1];
-					const char *proto = "UNKNOWN";
-					if (type == 1) proto = "TCP (SOCK_STREAM)";
-					else if (type == 2) proto = "UDP (SOCK_DGRAM)";
-					else if (type == 3) proto = "RAW/ICMP";
-
-					fprintf(log_file, "{\"pid\": %d, \"ppid\": %d, \"event\": \"SOCKET_CREATE\", \"protocol\": \"%s\"}\n",
-							req.pid, get_parent_pid(req.pid), proto);
-					fflush(log_file);
-				} else if (req.data.nr == SCMP_SYS(connect)) {
-					unsigned long addr_ptr = req.data.args[1];
-
-					struct sockaddr_in sa = {0};
-					if (addr_ptr != 0) {
-						struct iovec local_iov = { .iov_base = &sa, .iov_len = sizeof(sa) };
-						struct iovec remote_iov = { .iov_base = (void *)addr_ptr, .iov_len = sizeof(sa) };
-						process_vm_readv(req.pid, &local_iov, 1, &remote_iov, 1, 0);
-					}
-
-					// Convert IP and Port from network byte order
-					char ip_str[INET_ADDRSTRLEN] = {0};
-					inet_ntop(AF_INET, &(sa.sin_addr), ip_str, INET_ADDRSTRLEN);
-					int port = ntohs(sa.sin_port);
-
-					fprintf(log_file, "{\"pid\": %d, \"ppid\": %d, \"event\": \"CONNECT\", \"dest_ip\": \"%s\", \"dest_port\": %d}\n",
-							req.pid, get_parent_pid(req.pid), ip_str, port);
-					fflush(log_file);
-				} else if (req.data.nr == SCMP_SYS(sendto) || req.data.nr == SCMP_SYS(send)) {
-					size_t payload_size = (size_t)req.data.args[0];
-
-					fprintf(log_file, "{\"pid\": %d, \"ppid\": %d, \"event\": \"DATA_TRANSMIT\", \"payload_bytes\": %zu}\n",
-							req.pid, get_parent_pid(req.pid), payload_size);
-					fflush(log_file);
-				}
-
-
-				char path_buf[256] = {0};
-				if (path_ptr != 0) {
-					struct iovec local_iov = { .iov_base = path_buf, .iov_len = sizeof(path_buf) - 1 };
-					struct iovec remote_iov = { .iov_base = (void *)path_ptr, .iov_len = sizeof(path_buf) - 1 };
-					process_vm_readv(req.pid, &local_iov, 1, &remote_iov, 1, 0);
-				}
-
-
-				// Determine if intent is Read or Write based on open flags
-				// (O_ACCMODE mask extracts O_RDONLY (0), O_WRONLY (1), or O_RDWR (2))
-				int access_mode = flags & O_ACCMODE;
-				const char *intent = "UNKNOWN";
-				if (access_mode == O_RDONLY) {
-					intent = "FILE_READ";
-					fprintf(log_file, "{\"pid\": %d, \"intent\": \"%s\", \"path\": ",
-							req.pid, intent);
-					log_json_string(log_file, path_buf);
-					fprintf(log_file, ", \"ppid\":%u}\n", get_parent_pid(req.pid));
-					fflush(log_file);
-				} else if (access_mode == O_WRONLY || access_mode == O_RDWR || (flags & O_CREAT)) {
-					intent = "FILE_WRITE";
-					fprintf(log_file, "{\"pid\": %d, \"intent\": \"%s\", \"path\": ",
-							req.pid, intent);
-					log_json_string(log_file, path_buf);
-					fprintf(log_file, ", \"ppid\":%u}\n", get_parent_pid(req.pid));
-					fflush(log_file);
-				}				// Log structured telemetry (matching Section 2.6 spec)
-			}  else {
-				fprintf(log_file, "{\"pid\": %d, \"intent\": \"CLONE\", \"ppid\":%u}\n",
-						req.pid, get_parent_pid(req.pid));
-				fflush(log_file);
+			if (syscall_nr == SCMP_SYS(openat)) {
+				dirfd = (int)req.data.args[0];
+				path_ptr = req.data.args[1];
+				flags = req.data.args[2];
+			} else if (syscall_nr == SCMP_SYS(unlinkat)) {
+				dirfd = (int)req.data.args[0];
+				path_ptr = req.data.args[1];
+			} else if (syscall_nr == SCMP_SYS(unlink) ||
+			           syscall_nr == SCMP_SYS(rmdir)) {
+				path_ptr = req.data.args[0];
+			} else if (syscall_nr == SCMP_SYS(execve)) {
+				path_ptr = req.data.args[0];
+			} else if (syscall_nr == SCMP_SYS(execveat)) {
+				dirfd = (int)req.data.args[0];
+				path_ptr = req.data.args[1];
+			} else if (syscall_nr == SCMP_SYS(socket)) {
+				int type = (int)req.data.args[1] & 0xf;
+				const char *protocol = type == SOCK_STREAM ? "TCP" :
+				                       type == SOCK_DGRAM ? "UDP" :
+				                       type == SOCK_RAW ? "RAW" : "UNKNOWN";
+				log_network_event(log_file, req.pid, "SOCKET_CREATE",
+				                  protocol, NULL, 0, 0, 0);
+			} else if (syscall_nr == SCMP_SYS(connect)) {
+				char ip[INET6_ADDRSTRLEN] = {0};
+				int port = 0;
+				read_socket_address(req.pid, req.data.args[1],
+				                    req.data.args[2], ip, sizeof(ip), &port);
+				log_network_event(log_file, req.pid, "CONNECT", NULL,
+				                  ip, port, 0, 0);
+			} else if (syscall_nr == SCMP_SYS(send) ||
+			           syscall_nr == SCMP_SYS(sendto)) {
+				char ip[INET6_ADDRSTRLEN] = {0};
+				int port = 0;
+				if (syscall_nr == SCMP_SYS(sendto) && req.data.args[4])
+					read_socket_address(req.pid, req.data.args[4],
+					                    req.data.args[5], ip, sizeof(ip), &port);
+				/* send/sendto: args[2] is length; args[0] is the socket fd. */
+				log_network_event(log_file, req.pid, "DATA_TRANSMIT", NULL,
+				                  ip, port, (long long)req.data.args[2], 1);
 			}
 
+			if (path_ptr) read_tracee_string(req.pid, path_ptr, raw_path, sizeof(raw_path));
+			if (path_ptr) absolute_tracee_path(req.pid, dirfd, raw_path, path, sizeof(path));
+
+			if (syscall_nr == SCMP_SYS(openat) && path_ptr) {
+				int access_mode = flags & O_ACCMODE;
+				if (access_mode == O_RDONLY)
+					log_file_event(log_file, req.pid, "FILE_READ", path);
+				else if (access_mode == O_WRONLY || access_mode == O_RDWR ||
+				         (flags & (O_CREAT | O_TRUNC | O_APPEND)))
+					log_file_event(log_file, req.pid, "FILE_WRITE", path);
+			} else if ((syscall_nr == SCMP_SYS(unlink) ||
+			            syscall_nr == SCMP_SYS(unlinkat) ||
+			            syscall_nr == SCMP_SYS(rmdir)) && path_ptr) {
+				log_file_event(log_file, req.pid, "FILE_DELETE", path);
+			} else if ((syscall_nr == SCMP_SYS(execve) ||
+			            syscall_nr == SCMP_SYS(execveat)) && path_ptr) {
+				log_file_event(log_file, req.pid, "PROCESS_EXEC", path);
+			}
 
 			// Prepare response: allow the syscall to proceed normally
 			memset(&resp, 0, sizeof(resp));
