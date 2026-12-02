@@ -281,7 +281,6 @@ int main(int argc, char **argv) {
 			"--map-root-user",
 			"-f",
 			"-U",
-			"mount", "-t", "devpts", "devpts", "/dev/pts", "-o", "mode=0620,ptmxmode=0666",
 			"-R", "root/"
 		};
 		size_t prefix_len = sizeof(prefix) / sizeof(prefix[0]);
