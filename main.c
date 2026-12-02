@@ -281,6 +281,7 @@ int main(int argc, char **argv) {
 			"--map-root-user",
 			"-f",
 			"-U",
+			"mount", "-t", "devpts", "devpts", "/dev/pts", "-o", "mode=0620,ptmxmode=0666",
 			"-R", "root/"
 		};
 		size_t prefix_len = sizeof(prefix) / sizeof(prefix[0]);
@@ -452,12 +453,15 @@ int main(int argc, char **argv) {
 			}
 			arg[argc - 1] = NULL;
 
+
+			system("rm depsandbox.log suspicious-report.log");
 			execvp(argv[1], arg);
 
 			perror("execvp");
 			free(arg);
 			return 1;
 		}
+		system("cat suspicious-report.log");
 	}
 
     return 1;
